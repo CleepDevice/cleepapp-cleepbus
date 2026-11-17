@@ -2,14 +2,22 @@
 
 ## [Unreleased]
 
-### Added
-- Refresh the peer `auth` header from inventory so desktop sees live HTTP basic-auth state (same cadence as `remoteaccess`)
-
 ### Changed
-- Read device uuid from core (`get_device_uuid` / cleep.conf); peer header key remains `uuid`
+- Require pyre-gevent 1.0.1 (mailbox reconnect on beacon, monotonic peer timers,
+  beacon refreshes expiry only so dead TCP still gets evasive PING, JOIN/LEAVE
+  status mismatch no longer kills the bus greenlet)
 - Replace `postinst.sh` with declarative `scripts/postinst.json`
+- Read device uuid from core (`get_device_uuid` / cleep.conf); peer header key remains `uuid`
+- Force-refresh ZRE `remoteaccess` header when `core.remoteaccess.update` is received (before bus broadcast)
+- Sync ZRE ``hostname`` header on ``parameters.hostname.update`` (clears stale peer name after rename)
 - Map core peer device info (`_get_peer_device_info`) to ZRE headers in the app; inventory stays in `CleepExternalBus`
 - Apply changes to new test stack (pylint)
+
+### Added
+- Refresh the peer `auth` header from inventory so desktop sees live HTTP basic-auth state (same cadence as `remoteaccess`)
+- Promote ``auth`` onto ``get_peers`` entries for LAN gateway catalogue
+- Force-refresh ZRE `auth` header on ``parameters.auth.update`` (before bus broadcast)
+- Apply inbound peer header events locally (`parameters.auth.update`, `parameters.hostname.update`, `core.remoteaccess.update`) so peer cache stays fresh without reconnect
 
 ## [2.3.4] - 2026-10-16
 

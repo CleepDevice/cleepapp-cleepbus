@@ -22,7 +22,7 @@ class Cleepbus(CleepExternalBus):
     """
 
     MODULE_AUTHOR = "Cleep"
-    MODULE_VERSION = "2.3.4"
+    MODULE_VERSION = "2.3.5"
     MODULE_CATEGORY = "APPLICATION"
     MODULE_DEPS = []
     MODULE_DESCRIPTION = "Enables communications between all your Cleep devices through your home network"
@@ -212,20 +212,26 @@ class Cleepbus(CleepExternalBus):
             "remoteaccess": json.dumps(remoteaccess, sort_keys=True),
         }
 
-    def _refresh_peer_headers(self):
+    def _refresh_peer_headers(self, force=False):
         """
         Re-read core device info and update ZRE headers that changed.
+
+        Args:
+            force (bool): bypass refresh throttle (e.g. after remoteaccess update)
         """
         if not self.external_bus.is_running():
             return
 
         now = time.time()
-        if now - self.__last_peer_device_info_refresh < self.PEER_DEVICE_INFO_REFRESH:
+        if (
+            not force
+            and now - self.__last_peer_device_info_refresh < self.PEER_DEVICE_INFO_REFRESH
+        ):
             return
         self.__last_peer_device_info_refresh = now
 
         info = self._get_peer_device_info()
-        if info == self.__peer_device_info:
+        if not force and info == self.__peer_device_info:
             return
 
         new_headers = self._device_info_to_zre_headers(info)
@@ -233,7 +239,7 @@ class Cleepbus(CleepExternalBus):
         self.__peer_device_info = info
 
         for name, value in new_headers.items():
-            if old_headers.get(name) != value:
+            if force or old_headers.get(name) != value:
                 self.external_bus.set_header(name, value)
 
     @staticmethod
@@ -390,10 +396,20 @@ class Cleepbus(CleepExternalBus):
             }
 
         """
-        return {
-            peer_uuid: peer_infos.to_dict()
-            for peer_uuid, peer_infos in self.peers.items()
-        }
+        peers = {}
+        for peer_uuid, peer_infos in self.peers.items():
+            entry = peer_infos.to_dict()
+            # Promote auth from ZRE extra for gateway / Desktop catalogue
+            extra = peer_infos.extra or {}
+            auth_raw = extra.get("auth")
+            if isinstance(auth_raw, bool):
+                entry["auth"] = auth_raw
+            elif auth_raw is not None:
+                entry["auth"] = str(auth_raw) in ("1", "true", "True")
+            else:
+                entry["auth"] = False
+            peers[peer_uuid] = entry
+        return peers
 
     def _log_bus(self, kind, summary, detail=None):
         """
@@ -511,9 +527,77 @@ class Cleepbus(CleepExternalBus):
             task.start()
             return None
 
-        # send event
+        # Header-related peer events: keep local peer cache in sync, then
+        # re-inject on the internal bus for any local listeners.
+        self._apply_inbound_peer_header_event(peer_infos, message)
         self.send_event(message.event, message.params, to=message.to)
         return None
+
+    def _apply_inbound_peer_header_event(self, peer_infos, message):
+        """
+        Update local peer cache from inbound events that mirror ZRE headers.
+
+        Same fields advertised in peer headers (auth, hostname, remoteaccess)
+        are refreshed here so peers do not wait for a reconnect.
+
+        Args:
+            peer_infos (PeerInfos): peer that sent the event
+            message (MessageRequest): inbound event
+
+        Returns:
+            bool: True when peer data was updated
+        """
+        if not peer_infos or not message or not message.event:
+            return False
+
+        event = message.event
+        params = message.params or {}
+
+        if event == "parameters.auth.update":
+            enabled = params.get("enabled")
+            if not isinstance(enabled, bool):
+                return False
+            if peer_infos.extra is None:
+                peer_infos.extra = {}
+            peer_infos.extra["auth"] = "1" if enabled else "0"
+            self.logger.info(
+                'Peer "%s" auth updated to %s',
+                peer_infos.hostname or peer_infos.uuid,
+                peer_infos.extra["auth"],
+            )
+            return True
+
+        if event == "parameters.hostname.update":
+            hostname = params.get("hostname")
+            if not isinstance(hostname, str) or not hostname.strip():
+                return False
+            peer_infos.hostname = hostname.strip()
+            self.logger.info(
+                'Peer "%s" hostname updated to "%s"',
+                peer_infos.uuid,
+                peer_infos.hostname,
+            )
+            return True
+
+        if event == "core.remoteaccess.update":
+            urls = params.get("urls")
+            if not isinstance(urls, dict):
+                return False
+            if peer_infos.extra is None:
+                peer_infos.extra = {}
+            cleaned = {
+                str(name): url
+                for name, url in urls.items()
+                if isinstance(url, str) and url
+            }
+            peer_infos.extra["remoteaccess"] = json.dumps(cleaned, sort_keys=True)
+            self.logger.info(
+                'Peer "%s" remoteaccess updated',
+                peer_infos.hostname or peer_infos.uuid,
+            )
+            return True
+
+        return False
 
     def _inbound_command_timeout(self, message):
         """
@@ -676,6 +760,23 @@ class Cleepbus(CleepExternalBus):
                 self._log_bus("system", f"Network updated ({new_ip}) — starting bus")
                 self._start_external_bus()
             return
+
+        if event["event"] == "core.remoteaccess.update":
+            # Keep ZRE headers in sync immediately; event still propagates below
+            self._refresh_peer_headers(force=True)
+
+        if event["event"] == "parameters.auth.update":
+            # Auth flag is part of peer device-info; force header refresh before broadcast
+            self._refresh_peer_headers(force=True)
+
+        if event["event"] == "parameters.hostname.update":
+            # Hostname lives outside peer device-info; sync ZRE header + local cache
+            params = event.get("params") or {}
+            new_hostname = params.get("hostname")
+            if new_hostname and self.external_bus.is_running():
+                self.hostname.hostname = new_hostname
+                self.external_bus.set_header("hostname", new_hostname)
+                self.logger.info('Updated ZRE hostname header to "%s"', new_hostname)
 
         if (not event["startup"] if "startup" in event else True) and (
             event["propagate"] if "propagate" in event else False

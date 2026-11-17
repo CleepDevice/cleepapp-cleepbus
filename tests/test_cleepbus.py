@@ -206,6 +206,48 @@ class TestsCleepbus(unittest.TestCase):
             },
         )
 
+    def test_on_event_hostname_update_sets_zre_header(self):
+        self.init_session()
+        mock_pyrebus.return_value.is_running.return_value = True
+        mock_pyrebus.return_value.set_header.reset_mock()
+
+        self.module.on_event(
+            {
+                "event": "parameters.hostname.update",
+                "params": {"hostname": "new-pi-name"},
+                "propagate": True,
+                "startup": False,
+                "sender": "parameters",
+            }
+        )
+
+        mock_pyrebus.return_value.set_header.assert_any_call("hostname", "new-pi-name")
+        self.assertEqual(self.module.hostname.hostname, "new-pi-name")
+
+    def test_on_event_auth_update_refreshes_zre_header(self):
+        self.init_session()
+        mock_pyrebus.return_value.is_running.return_value = True
+        mock_pyrebus.return_value.set_header.reset_mock()
+        self.session.set_mock_command_response("get_auth_enabled", True)
+        self.module._Cleepbus__last_peer_device_info_refresh = 0
+        self.module._Cleepbus__peer_device_info = {
+            "uuid": self.module.uuid,
+            "auth": False,
+            "remoteaccess": {},
+        }
+
+        self.module.on_event(
+            {
+                "event": "parameters.auth.update",
+                "params": {"enabled": True},
+                "propagate": True,
+                "startup": False,
+                "sender": "parameters",
+            }
+        )
+
+        mock_pyrebus.return_value.set_header.assert_any_call("auth", "1")
+
     def test_refresh_remote_access_header(self):
         self.init_session()
         mock_pyrebus.return_value.is_running.return_value = True
@@ -476,6 +518,74 @@ class TestsCleepbus(unittest.TestCase):
             "my.dummy.event",
             {"param1": "value1"},
             to="dummy",
+        )
+
+    def test_on_message_received_auth_update_refreshes_peer_cache(self):
+        self.init_session()
+        peer_infos = PeerInfos(
+            uuid="123-456-789",
+            ident="1234567890",
+            hostname="dummyhostname",
+            ip="1.1.1.1",
+            macs=["00:00:00:00:00"],
+            extra={"auth": "0"},
+        )
+        self.module.peers = {"123-456-789": peer_infos}
+        msg = MessageRequest()
+        msg.event = "parameters.auth.update"
+        msg.params = {"enabled": True}
+        self.module.send_event = Mock()
+
+        self.module._on_message_received("1234567890", msg)
+
+        self.assertEqual(peer_infos.extra.get("auth"), "1")
+        self.assertTrue(self.module.get_peers()["123-456-789"]["auth"])
+        self.module.send_event.assert_called_with(
+            "parameters.auth.update",
+            {"enabled": True},
+            to=None,
+        )
+
+    def test_on_message_received_hostname_update_refreshes_peer_cache(self):
+        self.init_session()
+        peer_infos = PeerInfos(
+            uuid="123-456-789",
+            ident="1234567890",
+            hostname="old-name",
+            ip="1.1.1.1",
+            macs=["00:00:00:00:00"],
+        )
+        self.module.peers = {"123-456-789": peer_infos}
+        msg = MessageRequest()
+        msg.event = "parameters.hostname.update"
+        msg.params = {"hostname": "new-name"}
+        self.module.send_event = Mock()
+
+        self.module._on_message_received("1234567890", msg)
+
+        self.assertEqual(peer_infos.hostname, "new-name")
+
+    def test_on_message_received_remoteaccess_update_refreshes_peer_cache(self):
+        self.init_session()
+        peer_infos = PeerInfos(
+            uuid="123-456-789",
+            ident="1234567890",
+            hostname="dummyhostname",
+            ip="1.1.1.1",
+            macs=["00:00:00:00:00"],
+            extra={"remoteaccess": "{}"},
+        )
+        self.module.peers = {"123-456-789": peer_infos}
+        msg = MessageRequest()
+        msg.event = "core.remoteaccess.update"
+        msg.params = {"urls": {"ngrok": "https://dummy.ngrok.app"}}
+        self.module.send_event = Mock()
+
+        self.module._on_message_received("1234567890", msg)
+
+        self.assertEqual(
+            peer_infos.extra.get("remoteaccess"),
+            '{"ngrok": "https://dummy.ngrok.app"}',
         )
 
     def test_on_message_received_command(self):
