@@ -15,14 +15,14 @@
     <config-section cl-title="Peers" cl-icon="account-multiple"></config-section>
     <config-list
         cl-items="$ctrl.peersItems"
-        cl-empty="No peers discovered yet"
+        cl-empty="{{ $ctrl.loaded ? 'No peers discovered yet' : 'Loading…' }}"
         cl-empty-icon="lan-disconnect"
     ></config-list>
 
-    <config-section cl-title="Recent activity (last 20 bus events)" cl-icon="message-text-clock"></config-section>
+    <config-section cl-title="Recent activity" cl-icon="message-text-clock"></config-section>
     <config-list
         cl-items="$ctrl.messagesItems"
-        cl-empty="No activity recorded yet"
+        cl-empty="{{ $ctrl.loaded ? 'No activity recorded yet' : 'Loading…' }}"
         cl-empty-icon="message-off"
     ></config-list>
 

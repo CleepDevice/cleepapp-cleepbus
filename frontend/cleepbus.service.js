@@ -10,8 +10,4 @@ function(rpcService) {
     self.getBusStatus = function() {
         return rpcService.sendCommand('get_bus_status', 'cleepbus');
     };
-
-    self.getPeers = function() {
-        return rpcService.sendCommand('get_peers', 'cleepbus');
-    };
 }]);

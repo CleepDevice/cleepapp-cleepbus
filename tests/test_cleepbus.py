@@ -1,22 +1,24 @@
-from cleep.libs.tests import session, lib
-import unittest
-import logging
-import json
 import copy
-from backend.cleepbus import Cleepbus
-from backend.pyrebus import PyreBus
-from cleep.exception import (
-    InvalidParameter,
-    MissingParameter,
-    CommandError,
-    Unauthorized,
-)
-from cleep.common import PeerInfos, MessageRequest, MessageResponse
+import json
+import logging
 import os
 import time
-from uuid import UUID
-from unittest.mock import Mock, patch, ANY
+import unittest
 from threading import Timer
+from unittest.mock import ANY, Mock, patch
+from uuid import UUID
+
+from cleep.common import MessageRequest, MessageResponse, PeerInfos
+from cleep.exception import (
+    CommandError,
+    InvalidParameter,
+    MissingParameter,
+    Unauthorized,
+)
+from cleep.libs.tests import lib, session
+
+from backend.cleepbus import Cleepbus
+from backend.pyrebus import PyreBus
 
 mock_hostname = Mock()
 mock_pyrebus = Mock()
@@ -51,11 +53,17 @@ class TestsCleepbus(unittest.TestCase):
         self.session = session.TestSession(self)
         logging.basicConfig(
             level=logging.FATAL,
-            format=u"%(asctime)s %(name)s:%(lineno)d %(levelname)s : %(message)s",
+            format="%(asctime)s %(name)s:%(lineno)d %(levelname)s : %(message)s",
         )
 
         mock_hostname.return_value.get_hostname.return_value = "testhostname"
         mock_tools.raspberry_pi_infos.return_value = self.GET_RASPBERRY_INFOS
+        mock_pyrebus.return_value.start.side_effect = None
+        mock_pyrebus.return_value.stop.side_effect = None
+        mock_pyrebus.return_value.process_pending.side_effect = None
+        mock_pyrebus.return_value._send_command_response_to_peer.side_effect = None
+        mock_pyrebus.return_value.start.return_value = True
+        mock_pyrebus.return_value.process_pending.return_value = True
 
     def tearDown(self):
         self.session.clean()
@@ -63,22 +71,22 @@ class TestsCleepbus(unittest.TestCase):
         mock_pyrebus.reset_mock()
         mock_pyrebus.return_value.is_running.side_effect = None
         mock_pyrebus.return_value.run_once.side_effect = None
+        mock_pyrebus.return_value.process_pending.side_effect = None
+        mock_pyrebus.return_value.start.side_effect = None
+        mock_pyrebus.return_value.stop.side_effect = None
+        mock_pyrebus.return_value._send_command_response_to_peer.side_effect = None
+        mock_pyrebus.return_value.start.return_value = True
+        mock_pyrebus.return_value.process_pending.return_value = True
         mock_pyrebus.return_value.endpoint = None
 
     def init_session(self, start_module=True, device_uuid="123-456-789"):
         self.module = self.session.setup(Cleepbus, mock_on_start=False, mock_on_stop=False)
         self.module.get_device_uuid = Mock(return_value=device_uuid)
-        self.session.add_mock_command(
-            self.session.make_mock_command("get_remote_access_urls", {})
-        )
-        self.session.add_mock_command(
-            self.session.make_mock_command("get_auth_enabled", False)
-        )
+        self.session.add_mock_command(self.session.make_mock_command("get_remote_access_urls", {}))
+        self.session.add_mock_command(self.session.make_mock_command("get_auth_enabled", False))
         if start_module:
             self.session.start_module(self.module)
-            self.session.add_mock_command(
-                self.session.make_mock_command("get_modules", self.GET_MODULES)
-            )
+            self.session.add_mock_command(self.session.make_mock_command("get_modules", self.GET_MODULES))
 
     def make_header(self):
         return {
@@ -171,15 +179,11 @@ class TestsCleepbus(unittest.TestCase):
     def test_get_peer_infos_includes_remote_access(self):
         self.init_session()
         mock_pyrebus.return_value.get_mac_addresses.return_value = ["00:00:00:00:00:00"]
-        self.session.set_mock_command_response(
-            "get_remote_access_urls", {"ngrok": "https://dummy.ngrok.app"}
-        )
+        self.session.set_mock_command_response("get_remote_access_urls", {"ngrok": "https://dummy.ngrok.app"})
 
         infos = self.module.get_peer_infos()
 
-        self.assertEqual(
-            infos["remoteaccess"], '{"ngrok": "https://dummy.ngrok.app"}'
-        )
+        self.assertEqual(infos["remoteaccess"], '{"ngrok": "https://dummy.ngrok.app"}')
 
     def test_get_peer_infos_includes_auth(self):
         self.init_session()
@@ -193,10 +197,12 @@ class TestsCleepbus(unittest.TestCase):
     def test_device_info_to_zre_headers(self):
         self.init_session()
 
-        headers = self.module._device_info_to_zre_headers({
-            "auth": True,
-            "remoteaccess": {"ngrok": "https://dummy.ngrok.app", "bad": None},
-        })
+        headers = self.module._device_info_to_zre_headers(
+            {
+                "auth": True,
+                "remoteaccess": {"ngrok": "https://dummy.ngrok.app", "bad": None},
+            }
+        )
 
         self.assertEqual(
             headers,
@@ -223,6 +229,24 @@ class TestsCleepbus(unittest.TestCase):
 
         mock_pyrebus.return_value.set_header.assert_any_call("hostname", "new-pi-name")
         self.assertEqual(self.module.hostname.hostname, "new-pi-name")
+
+    def test_on_event_hostname_update_caches_when_bus_stopped(self):
+        self.init_session()
+        mock_pyrebus.return_value.is_running.return_value = False
+        mock_pyrebus.return_value.set_header.reset_mock()
+
+        self.module.on_event(
+            {
+                "event": "parameters.hostname.update",
+                "params": {"hostname": "offline-name"},
+                "propagate": False,
+                "startup": False,
+                "sender": "parameters",
+            }
+        )
+
+        self.assertEqual(self.module.hostname.hostname, "offline-name")
+        self.assertFalse(mock_pyrebus.return_value.set_header.called)
 
     def test_on_event_auth_update_refreshes_zre_header(self):
         self.init_session()
@@ -252,9 +276,7 @@ class TestsCleepbus(unittest.TestCase):
         self.init_session()
         mock_pyrebus.return_value.is_running.return_value = True
         mock_pyrebus.return_value.set_header.reset_mock()
-        self.session.set_mock_command_response(
-            "get_remote_access_urls", {"ngrok": "https://dummy.ngrok.app"}
-        )
+        self.session.set_mock_command_response("get_remote_access_urls", {"ngrok": "https://dummy.ngrok.app"})
         self.module._Cleepbus__last_peer_device_info_refresh = 0
         self.module._Cleepbus__peer_device_info = {
             "uuid": self.module.uuid,
@@ -264,9 +286,7 @@ class TestsCleepbus(unittest.TestCase):
 
         self.module._refresh_peer_headers()
 
-        mock_pyrebus.return_value.set_header.assert_called_once_with(
-            "remoteaccess", '{"ngrok": "https://dummy.ngrok.app"}'
-        )
+        mock_pyrebus.return_value.set_header.assert_called_once_with("remoteaccess", '{"ngrok": "https://dummy.ngrok.app"}')
 
         mock_pyrebus.return_value.set_header.reset_mock()
         self.module._Cleepbus__last_peer_device_info_refresh = 0
@@ -381,10 +401,11 @@ class TestsCleepbus(unittest.TestCase):
 
     def test_on_process(self):
         self.init_session()
+        mock_pyrebus.return_value.process_pending.return_value = True
 
         self.module._on_process()
 
-        mock_pyrebus.return_value.run_once.assert_called()
+        mock_pyrebus.return_value.process_pending.assert_called()
 
     def test_start_external_bus(self):
         self.init_session()
@@ -397,22 +418,22 @@ class TestsCleepbus(unittest.TestCase):
 
     def test_stop_external_bus(self):
         self.init_session()
+        peer = PeerInfos(uuid="aaa", ident="id1", hostname="peer-a", ip="192.168.1.2")
+        peer.online = True
+        self.module.peers["aaa"] = peer
 
         self.module._stop_external_bus()
 
         mock_pyrebus.return_value.stop.assert_called()
+        self.assertFalse(peer.online)
 
     def test_get_bus_status(self):
         self.init_session()
         mock_pyrebus.return_value.is_running.return_value = True
         mock_pyrebus.return_value.endpoint = "tcp://192.168.1.10:5670"
-        peer_online = PeerInfos(
-            uuid="aaa", ident="id1", hostname="peer-a", ip="192.168.1.2"
-        )
+        peer_online = PeerInfos(uuid="aaa", ident="id1", hostname="peer-a", ip="192.168.1.2")
         peer_online.online = True
-        peer_offline = PeerInfos(
-            uuid="bbb", ident="id2", hostname="peer-b", ip="192.168.1.3"
-        )
+        peer_offline = PeerInfos(uuid="bbb", ident="id2", hostname="peer-b", ip="192.168.1.3")
         peer_offline.online = False
         self.module.peers = {"aaa": peer_online, "bbb": peer_offline}
         self.module._log_bus("system", "External bus started", "tcp://192.168.1.10:5670")
@@ -453,9 +474,7 @@ class TestsCleepbus(unittest.TestCase):
                 port=8000,
                 macs=["00:00:00:00:00"],
             ),
-            "peer2": PeerInfos(
-                uuid="456", ident="999", cleepdesktop=True, hostname="dummy"
-            ),
+            "peer2": PeerInfos(uuid="456", ident="999", cleepdesktop=True, hostname="dummy"),
         }
 
         peers = self.module.get_peers()
@@ -473,6 +492,7 @@ class TestsCleepbus(unittest.TestCase):
                     "port": 8000,
                     "hostname": None,
                     "online": False,
+                    "auth": False,
                 },
                 "peer2": {
                     "cleepdesktop": True,
@@ -484,6 +504,7 @@ class TestsCleepbus(unittest.TestCase):
                     "port": 80,
                     "hostname": "dummy",
                     "online": False,
+                    "auth": False,
                 },
             },
         )
@@ -644,12 +665,8 @@ class TestsCleepbus(unittest.TestCase):
 
         self.module._execute_inbound_command(msg)
 
-        self.module.send_command.assert_called_with(
-            "my_command", "dummy", {"param1": "value1"}, 5.0
-        )
-        mock_pyrebus.return_value._send_command_response_to_peer.assert_called_with(
-            msg, resp
-        )
+        self.module.send_command.assert_called_with("my_command", "dummy", {"param1": "value1"}, 5.0)
+        mock_pyrebus.return_value._send_command_response_to_peer.assert_called_with(msg, resp)
 
     def test_on_message_received_from_unknown_peer(self):
         self.init_session()
@@ -708,6 +725,15 @@ class TestsCleepbus(unittest.TestCase):
                 },
             },
         )
+
+    def test_on_peer_connected_without_uuid_ignored(self):
+        self.init_session()
+        peer_infos = self.make_peer_infos()
+        peer_infos.uuid = None
+
+        self.module._on_peer_connected("987-654-321", peer_infos)
+
+        self.assertEqual(self.module.peers, {})
 
     def test_on_peer_connected_peer_reconnection(self):
         self.init_session()
@@ -885,10 +911,35 @@ class TestsCleepbus(unittest.TestCase):
 
         self.assertFalse(self.module._restart_external_bus.called)
 
+    def test_on_event_handle_network_update_exact_ip_not_substring(self):
+        """Old 'new_ip in endpoint' treated 10.0.0.1 as matching tcp://10.0.0.15 (false negative)."""
+        self.init_session()
+        mock_pyrebus.return_value.is_running.return_value = True
+        mock_pyrebus.return_value.endpoint = "tcp://10.0.0.15:5670"
+        self.module._restart_external_bus = Mock()
+
+        self.module.on_event(
+            {
+                "startup": False,
+                "event": "network.status.update",
+                "params": {"ipaddress": "10.0.0.1"},
+                "propagate": False,
+            }
+        )
+
+        # Exact host differs → restart (substring match would have skipped)
+        self.module._restart_external_bus.assert_called()
+
+    def test_endpoint_ip_parse(self):
+        self.assertEqual(Cleepbus._endpoint_ip("tcp://192.168.1.10:5670"), "192.168.1.10")
+        self.assertIsNone(Cleepbus._endpoint_ip(""))
+        self.assertIsNone(Cleepbus._endpoint_ip(None))
+
     def test_on_process_restarts_when_bus_dies(self):
         self.init_session()
-        mock_pyrebus.return_value.is_running.side_effect = [True, False]
-        mock_pyrebus.return_value.run_once.return_value = False
+        # return_value (not side_effect): _refresh_peer_headers also calls is_running()
+        mock_pyrebus.return_value.is_running.return_value = True
+        mock_pyrebus.return_value.process_pending.return_value = False
         self.module._stop_external_bus = Mock()
         self.module._restart_external_bus = Mock()
 
@@ -911,15 +962,14 @@ class TestsCleepbus(unittest.TestCase):
 
     def test_send_command_to_peer(self):
         self.init_session()
+        mock_pyrebus.return_value.is_running.return_value = True
         peer_infos = self.make_peer_infos()
         peer_infos.online = True
         self.module.peers = {
             peer_infos.uuid: peer_infos,
         }
 
-        self.module._send_command_to_peer(
-            "my_command", "dummy", peer_infos.uuid, {"param1": "value1"}
-        )
+        self.module._send_command_to_peer("my_command", "dummy", peer_infos.uuid, {"param1": "value1"})
 
         mock_pyrebus.return_value.send_message.assert_called()
         msg = mock_pyrebus.return_value.send_message.call_args.args[0]
@@ -939,68 +989,43 @@ class TestsCleepbus(unittest.TestCase):
         }
 
         with self.assertRaises(MissingParameter) as cm:
-            self.module._send_command_to_peer(
-                None, "dummy", peer_infos.uuid, {"param1": "value1"}
-            )
+            self.module._send_command_to_peer(None, "dummy", peer_infos.uuid, {"param1": "value1"})
         self.assertEqual(str(cm.exception), 'Parameter "command" is missing')
         with self.assertRaises(MissingParameter) as cm:
-            self.module._send_command_to_peer(
-                "my_command", None, peer_infos.uuid, {"param1": "value1"}
-            )
+            self.module._send_command_to_peer("my_command", None, peer_infos.uuid, {"param1": "value1"})
         self.assertEqual(str(cm.exception), 'Parameter "to" is missing')
         with self.assertRaises(MissingParameter) as cm:
-            self.module._send_command_to_peer(
-                "my_command", "dummy", None, {"param1": "value1"}
-            )
+            self.module._send_command_to_peer("my_command", "dummy", None, {"param1": "value1"})
         self.assertEqual(str(cm.exception), 'Parameter "peer_uuid" is missing')
 
         with self.assertRaises(InvalidParameter) as cm:
-            self.module._send_command_to_peer(
-                "", "dummy", peer_infos.uuid, {"param1": "value1"}
-            )
-        self.assertEqual(
-            str(cm.exception), 'Parameter "command" is invalid (specified="")'
-        )
+            self.module._send_command_to_peer("", "dummy", peer_infos.uuid, {"param1": "value1"})
+        self.assertEqual(str(cm.exception), 'Parameter "command" is invalid (specified="")')
         with self.assertRaises(InvalidParameter) as cm:
-            self.module._send_command_to_peer(
-                "my_command", "", peer_infos.uuid, {"param1": "value1"}
-            )
+            self.module._send_command_to_peer("my_command", "", peer_infos.uuid, {"param1": "value1"})
         self.assertEqual(str(cm.exception), 'Parameter "to" is invalid (specified="")')
         with self.assertRaises(InvalidParameter) as cm:
-            self.module._send_command_to_peer(
-                "my_command", "dummy", "", {"param1": "value1"}
-            )
-        self.assertEqual(
-            str(cm.exception), 'Parameter "peer_uuid" is invalid (specified="")'
-        )
+            self.module._send_command_to_peer("my_command", "dummy", "", {"param1": "value1"})
+        self.assertEqual(str(cm.exception), 'Parameter "peer_uuid" is invalid (specified="")')
         with self.assertRaises(InvalidParameter) as cm:
-            self.module._send_command_to_peer(
-                "my_command", "dummy", "123-123-123", {"param1": "value1"}
-            )
-        self.assertEqual(
-            str(cm.exception), 'Specified peer "123-123-123" does not exist'
-        )
+            self.module._send_command_to_peer("my_command", "dummy", "123-123-123", {"param1": "value1"})
+        self.assertEqual(str(cm.exception), 'Specified peer "123-123-123" does not exist')
         peer_infos.online = False
         with self.assertRaises(InvalidParameter) as cm:
-            self.module._send_command_to_peer(
-                "my_command", "dummy", peer_infos.uuid, {"param1": "value1"}
-            )
-        self.assertEqual(
-            str(cm.exception), 'Specified peer "%s" is not online' % peer_infos.uuid
-        )
+            self.module._send_command_to_peer("my_command", "dummy", peer_infos.uuid, {"param1": "value1"})
+        self.assertEqual(str(cm.exception), 'Specified peer "%s" is not online' % peer_infos.uuid)
         peer_infos.online = True
 
     def test_send_event_to_peer(self):
         self.init_session()
+        mock_pyrebus.return_value.is_running.return_value = True
         peer_infos = self.make_peer_infos()
         peer_infos.online = True
         self.module.peers = {
             peer_infos.uuid: peer_infos,
         }
 
-        self.module._send_event_to_peer(
-            "my_event", peer_infos.uuid, {"param1": "value1"}
-        )
+        self.module._send_event_to_peer("my_event", peer_infos.uuid, {"param1": "value1"})
 
         mock_pyrebus.return_value.send_message.assert_called()
         msg = mock_pyrebus.return_value.send_message.call_args.args[0]
@@ -1021,17 +1046,291 @@ class TestsCleepbus(unittest.TestCase):
 
         with self.assertRaises(InvalidParameter) as cm:
             self.module._send_event_to_peer("my_event", "123-123-123", {"param1": "value1"})
-        self.assertEqual(
-            str(cm.exception), 'Specified peer "123-123-123" does not exist'
-        )
+        self.assertEqual(str(cm.exception), 'Specified peer "123-123-123" does not exist')
         peer_infos.online = False
         with self.assertRaises(InvalidParameter) as cm:
-            self.module._send_event_to_peer(
-                "my_event", peer_infos.uuid, {"param1": "value1"}
-            )
-        self.assertEqual(
-            str(cm.exception), 'Specified peer "%s" is not online' % peer_infos.uuid
+            self.module._send_event_to_peer("my_event", peer_infos.uuid, {"param1": "value1"})
+        self.assertEqual(str(cm.exception), 'Specified peer "%s" is not online' % peer_infos.uuid)
+
+    def test_device_info_to_zre_headers_non_dict_remoteaccess(self):
+        self.init_session()
+
+        headers = self.module._device_info_to_zre_headers({"auth": False, "remoteaccess": "bad"})
+
+        self.assertEqual(headers["auth"], "0")
+        self.assertEqual(headers["remoteaccess"], "{}")
+
+    def test_on_process_process_pending_exception(self):
+        self.init_session()
+        mock_pyrebus.return_value.is_running.return_value = True
+        mock_pyrebus.return_value.process_pending.side_effect = Exception("poll boom")
+        self.module._stop_external_bus = Mock()
+        self.module._restart_external_bus = Mock()
+
+        self.module._on_process()
+
+        self.module._stop_external_bus.assert_called()
+        self.module._restart_external_bus.assert_called()
+        self.assertTrue(self.module._Cleepbus__restart_pending)
+
+    def test_on_process_stop_raises_still_restarts(self):
+        self.init_session()
+        mock_pyrebus.return_value.is_running.return_value = True
+        mock_pyrebus.return_value.process_pending.return_value = False
+        self.module._stop_external_bus = Mock(side_effect=Exception("stop fail"))
+        self.module._restart_external_bus = Mock()
+
+        self.module._on_process()
+
+        self.module._restart_external_bus.assert_called()
+
+    def test_start_external_bus_exception(self):
+        self.init_session()
+        mock_pyrebus.return_value.start.side_effect = Exception("start fail")
+        mock_pyrebus.return_value.stop.side_effect = Exception("stop fail")
+
+        self.module._start_external_bus()
+
+        self.assertTrue(self.module._Cleepbus__restart_pending)
+        mock_pyrebus.return_value.stop.assert_called()
+
+    def test_start_external_bus_loopback(self):
+        self.init_session()
+        self.module.get_peer_infos = Mock(return_value={"uuid": "x"})
+        mock_pyrebus.return_value.start = Mock(return_value=False)
+        mock_pyrebus.return_value.stop = Mock()
+
+        self.module._start_external_bus()
+
+        mock_pyrebus.return_value.start.assert_called()
+        mock_pyrebus.return_value.stop.assert_called()
+        self.assertTrue(self.module._Cleepbus__restart_pending)
+
+    def test_start_external_bus_loopback_stop_cleanup_fails(self):
+        self.init_session()
+        self.module.get_peer_infos = Mock(return_value={"uuid": "x"})
+        mock_pyrebus.return_value.start = Mock(return_value=False)
+        mock_pyrebus.return_value.stop = Mock(side_effect=Exception("stop fail"))
+
+        self.module._start_external_bus()
+
+        self.assertTrue(self.module._Cleepbus__restart_pending)
+        mock_pyrebus.return_value.stop.assert_called()
+
+    def test_on_event_remoteaccess_forces_header_refresh(self):
+        self.init_session()
+        mock_pyrebus.return_value.is_running.return_value = True
+        self.module._refresh_peer_headers = Mock()
+
+        self.module.on_event(
+            {
+                "event": "core.remoteaccess.update",
+                "params": {"urls": {}},
+                "propagate": False,
+                "startup": False,
+                "sender": "core",
+            }
         )
+
+        self.module._refresh_peer_headers.assert_called_with(force=True)
+
+    def test_restart_external_bus_stop_and_start_failures(self):
+        self.init_session()
+        self.module._Cleepbus__last_restart_attempt = 0
+        self.module._stop_external_bus = Mock(side_effect=Exception("stop fail"))
+        self.module._start_external_bus = Mock(side_effect=Exception("start fail"))
+
+        self.module._restart_external_bus()
+
+        self.assertTrue(self.module._Cleepbus__restart_pending)
+        self.module._stop_external_bus.assert_called()
+        self.module._start_external_bus.assert_called()
+
+    def test_endpoint_ip_parse_exception(self):
+        with patch("backend.cleepbus.urlparse", side_effect=Exception("bad url")):
+            self.assertIsNone(Cleepbus._endpoint_ip("tcp://192.168.1.10:5670"))
+
+    def test_get_peers_auth_bool_and_string(self):
+        self.init_session()
+        peer_bool = PeerInfos(uuid="a", ident="1", extra={"auth": True})
+        peer_str = PeerInfos(uuid="b", ident="2", extra={"auth": "true"})
+        self.module.peers = {"a": peer_bool, "b": peer_str}
+
+        peers = self.module.get_peers()
+
+        self.assertTrue(peers["a"]["auth"])
+        self.assertTrue(peers["b"]["auth"])
+
+    def test_log_bus_truncates_long_detail(self):
+        self.init_session()
+        long_detail = "x" * 300
+
+        self.module._log_bus("system", "summary", long_detail)
+
+        detail = list(self.module._Cleepbus__bus_log)[-1]["detail"]
+        self.assertEqual(len(detail), 240)
+        self.assertTrue(detail.endswith("..."))
+
+    def test_apply_inbound_peer_header_event_edge_cases(self):
+        self.init_session()
+        peer = PeerInfos(uuid="u1", ident="i1", hostname="h", extra=None)
+        msg = MessageRequest()
+
+        self.assertFalse(self.module._apply_inbound_peer_header_event(None, msg))
+        self.assertFalse(self.module._apply_inbound_peer_header_event(peer, None))
+        msg.event = None
+        self.assertFalse(self.module._apply_inbound_peer_header_event(peer, msg))
+
+        msg.event = "parameters.auth.update"
+        msg.params = {"enabled": "yes"}
+        self.assertFalse(self.module._apply_inbound_peer_header_event(peer, msg))
+        msg.params = {"enabled": True}
+        self.assertTrue(self.module._apply_inbound_peer_header_event(peer, msg))
+        self.assertEqual(peer.extra["auth"], "1")
+
+        peer.extra = None
+        msg.event = "parameters.hostname.update"
+        msg.params = {"hostname": "  "}
+        self.assertFalse(self.module._apply_inbound_peer_header_event(peer, msg))
+        msg.params = {"hostname": " renamed "}
+        self.assertTrue(self.module._apply_inbound_peer_header_event(peer, msg))
+        self.assertEqual(peer.hostname, "renamed")
+
+        peer.extra = None
+        msg.event = "core.remoteaccess.update"
+        msg.params = {"urls": "bad"}
+        self.assertFalse(self.module._apply_inbound_peer_header_event(peer, msg))
+        msg.params = {"urls": {"ngrok": "https://x", "bad": 1}}
+        self.assertTrue(self.module._apply_inbound_peer_header_event(peer, msg))
+        self.assertIn("ngrok", peer.extra["remoteaccess"])
+
+        msg.event = "other.event"
+        self.assertFalse(self.module._apply_inbound_peer_header_event(peer, msg))
+
+    def test_inbound_command_timeout_uses_message_timeout(self):
+        self.init_session()
+        msg = MessageRequest()
+        msg.timeout = 9.0
+
+        self.assertEqual(self.module._inbound_command_timeout(msg), 7.0)
+
+    def test_execute_inbound_command_wraps_dict_and_invalid(self):
+        self.init_session()
+        peer = PeerInfos(uuid="u1", ident="i1")
+        msg = MessageRequest()
+        msg.command = "cmd"
+        msg.to = "mod"
+        msg.params = {}
+        msg.peer_infos = peer
+        mock_pyrebus.return_value._send_command_response_to_peer.side_effect = None
+        mock_pyrebus.return_value._send_command_response_to_peer.reset_mock()
+
+        self.module.send_command = Mock(return_value={"error": False, "data": {"ok": 1}})
+        self.module._execute_inbound_command(msg)
+        sent = mock_pyrebus.return_value._send_command_response_to_peer.call_args[0][1]
+        self.assertIsInstance(sent, MessageResponse)
+        self.assertFalse(sent.error)
+        self.assertEqual(sent.data, {"ok": 1})
+
+        mock_pyrebus.return_value._send_command_response_to_peer.reset_mock()
+        self.module.send_command = Mock(return_value="weird")
+        self.module._execute_inbound_command(msg)
+        sent = mock_pyrebus.return_value._send_command_response_to_peer.call_args[0][1]
+        self.assertTrue(sent.error)
+        self.assertEqual(sent.message, "Invalid command response type")
+
+    def test_execute_inbound_command_exception_paths(self):
+        self.init_session()
+        peer = PeerInfos(uuid="u1", ident="i1")
+        msg = MessageRequest()
+        msg.command = "cmd"
+        msg.to = "mod"
+        msg.params = {}
+        msg.peer_infos = peer
+        self.module.send_command = Mock(side_effect=Exception("boom"))
+        mock_pyrebus.return_value._send_command_response_to_peer.side_effect = None
+        mock_pyrebus.return_value._send_command_response_to_peer.reset_mock()
+
+        self.module._execute_inbound_command(msg)
+        mock_pyrebus.return_value._send_command_response_to_peer.assert_called()
+
+        mock_pyrebus.return_value._send_command_response_to_peer.side_effect = Exception("send fail")
+        self.module._execute_inbound_command(msg)
+
+    def test_on_event_network_update_start_when_stopped(self):
+        self.init_session()
+        mock_pyrebus.return_value.is_running.return_value = False
+        self.module._Cleepbus__restart_pending = False
+        self.module._start_external_bus = Mock()
+
+        self.module.on_event(
+            {
+                "startup": False,
+                "event": "network.status.update",
+                "params": {"ipaddress": "192.168.1.50"},
+                "propagate": False,
+            }
+        )
+
+        self.module._start_external_bus.assert_called()
+
+    def test_on_event_network_update_start_failure_sets_pending(self):
+        self.init_session()
+        mock_pyrebus.return_value.is_running.return_value = False
+        self.module._Cleepbus__restart_pending = False
+        self.module._start_external_bus = Mock(side_effect=Exception("fail"))
+
+        self.module.on_event(
+            {
+                "startup": False,
+                "event": "network.status.update",
+                "params": {"ipaddress": "192.168.1.50"},
+                "propagate": False,
+            }
+        )
+
+        self.assertTrue(self.module._Cleepbus__restart_pending)
+
+    def test_on_event_drops_propagate_when_bus_stopped(self):
+        self.init_session()
+        mock_pyrebus.return_value.is_running.return_value = False
+        mock_pyrebus.return_value.send_message.reset_mock()
+
+        self.module.on_event(
+            {
+                "event": "dummy.event",
+                "params": {},
+                "propagate": True,
+                "startup": False,
+                "sender": "mod",
+            }
+        )
+
+        self.assertFalse(mock_pyrebus.return_value.send_message.called)
+
+    def test_send_command_to_peer_int_timeout_and_bus_down(self):
+        self.init_session()
+        peer = self.make_peer_infos()
+        peer.online = True
+        self.module.peers = {peer.uuid: peer}
+        mock_pyrebus.return_value.is_running.return_value = True
+
+        self.module._send_command_to_peer("cmd", "mod", peer.uuid, {}, timeout=10)
+        self.assertEqual(mock_pyrebus.return_value.send_message.call_args.args[0].timeout, 10.0)
+
+        mock_pyrebus.return_value.is_running.return_value = False
+        with self.assertRaises(CommandError):
+            self.module._send_command_to_peer("cmd", "mod", peer.uuid, {}, timeout=10.0)
+
+    def test_send_event_to_peer_bus_down(self):
+        self.init_session()
+        peer = self.make_peer_infos()
+        peer.online = True
+        self.module.peers = {peer.uuid: peer}
+        mock_pyrebus.return_value.is_running.return_value = False
+
+        with self.assertRaises(CommandError):
+            self.module._send_event_to_peer("evt", peer.uuid, {})
 
 
 class TestsFunctionnalCleepbus(unittest.TestCase):
@@ -1046,7 +1345,7 @@ class TestsFunctionnalCleepbus(unittest.TestCase):
         self.session = session.TestSession(self)
         logging.basicConfig(
             level=logging.FATAL,
-            format=u"%(asctime)s %(name)s:%(lineno)d %(levelname)s : %(message)s",
+            format="%(asctime)s %(name)s:%(lineno)d %(levelname)s : %(message)s",
         )
 
     def tearDown(self):
@@ -1067,9 +1366,7 @@ class TestsFunctionnalCleepbus(unittest.TestCase):
         )
 
         self.session.start_module(self.module)
-        self.session.add_mock_command(
-            self.session.make_mock_command("get_modules", self.GET_MODULES)
-        )
+        self.session.add_mock_command(self.session.make_mock_command("get_modules", self.GET_MODULES))
         self.module.on_event({"event": "network.status.up"})
 
     def test_send_event_to_peers(self):
@@ -1117,9 +1414,7 @@ class TestsFunctionnalCleepbus(unittest.TestCase):
 
         peer_uuid = "19038bd4-fa38-42a0-ae39-1460a65bf471"
         peer_ident = "8bd91d82-3265-40d0-9417-f08c46468d25"
-        peer_infos = PeerInfos(
-            uuid=peer_uuid, ident=peer_ident, ip="0.0.0.0", macs=["00:00:00:00:00:00"]
-        )
+        peer_infos = PeerInfos(uuid=peer_uuid, ident=peer_ident, ip="0.0.0.0", macs=["00:00:00:00:00:00"])
         peer_infos.online = True
         self.module.peers = {
             peer_uuid: peer_infos,
@@ -1249,16 +1544,14 @@ class TestsPyrebus(unittest.TestCase):
         lib.TestLib(self)
         logging.basicConfig(
             level=logging.FATAL,
-            format=u"%(asctime)s %(name)s:%(lineno)d %(levelname)s : %(message)s",
+            format="%(asctime)s %(name)s:%(lineno)d %(levelname)s : %(message)s",
         )
 
         self.messages = []
         self.peers = {}
         self.online = {}
         self.mock_crashreport = Mock()
-        self.peer_infos = PeerInfos(
-            uuid="123-456-789", ident="987-654-321", ip="1.2.3.4"
-        )
+        self.peer_infos = PeerInfos(uuid="123-456-789", ident="987-654-321", ip="1.2.3.4")
         self.decode_peer_infos = Mock(return_value=self.peer_infos)
 
     def tearDown(self):
@@ -1340,39 +1633,25 @@ class TestsPyrebus(unittest.TestCase):
 
         with self.assertRaises(Exception) as cm:
             self.lib.start(None)
-        self.assertEqual(
-            str(cm.exception), 'Parameter "infos" is not specified or invalid'
-        )
+        self.assertEqual(str(cm.exception), 'Parameter "infos" is not specified or invalid')
         with self.assertRaises(Exception) as cm:
             self.lib.start({})
-        self.assertEqual(
-            str(cm.exception), 'Parameter "infos" is not specified or invalid'
-        )
+        self.assertEqual(str(cm.exception), 'Parameter "infos" is not specified or invalid')
         with self.assertRaises(Exception) as cm:
             self.lib.start(["hello", "ola", "bonjour"])
-        self.assertEqual(
-            str(cm.exception), 'Parameter "infos" is not specified or invalid'
-        )
+        self.assertEqual(str(cm.exception), 'Parameter "infos" is not specified or invalid')
         with self.assertRaises(Exception) as cm:
             self.lib.start({"field": "value"}, "")
-        self.assertEqual(
-            str(cm.exception), 'Parameter "bus_name" is not specified or invalid'
-        )
+        self.assertEqual(str(cm.exception), 'Parameter "bus_name" is not specified or invalid')
         with self.assertRaises(Exception) as cm:
             self.lib.start({"field": "value"}, 12.34)
-        self.assertEqual(
-            str(cm.exception), 'Parameter "bus_name" is not specified or invalid'
-        )
+        self.assertEqual(str(cm.exception), 'Parameter "bus_name" is not specified or invalid')
         with self.assertRaises(Exception) as cm:
             self.lib.start({"field": "value"}, "bus", "")
-        self.assertEqual(
-            str(cm.exception), 'Parameter "bus_channel" is not specified or invalid'
-        )
+        self.assertEqual(str(cm.exception), 'Parameter "bus_channel" is not specified or invalid')
         with self.assertRaises(Exception) as cm:
             self.lib.start({"field": "value"}, "bus", 12.34)
-        self.assertEqual(
-            str(cm.exception), 'Parameter "bus_channel" is not specified or invalid'
-        )
+        self.assertEqual(str(cm.exception), 'Parameter "bus_channel" is not specified or invalid')
 
     @patch("backend.pyrebus.Pyre")
     @patch("backend.pyrebus.zmq")
@@ -1481,10 +1760,29 @@ class TestsPyrebus(unittest.TestCase):
         self.lib._message_to_send_to_pipe = Mock(return_value=True)
         self.lib._message_to_receive_from_pipe = Mock(return_value=True)
 
-        self.assertTrue(self.lib.run_once())
+        self.assertFalse(self.lib.run_once())
 
         self.assertFalse(self.lib._message_to_send_to_pipe.called)
         self.assertFalse(self.lib._message_to_receive_from_pipe.called)
+
+    def test_process_pending_drains_then_idles(self):
+        self.init_lib()
+        self.lib._PyreBus__externalbus_configured = True
+        # first frame OK, second idle → stop draining
+        self.lib._process_one = Mock(side_effect=[PyreBus._PROCESS_OK, PyreBus._PROCESS_IDLE])
+
+        self.assertTrue(self.lib.process_pending(max_frames=8))
+
+        self.assertEqual(self.lib._process_one.call_count, 2)
+        self.assertEqual(self.lib._process_one.call_args_list[0][0][0], PyreBus.POLL_TIMEOUT)
+        self.assertEqual(self.lib._process_one.call_args_list[1][0][0], 0)
+
+    def test_process_pending_stops_on_death(self):
+        self.init_lib()
+        self.lib._PyreBus__externalbus_configured = True
+        self.lib._process_one = Mock(return_value=PyreBus._PROCESS_STOPPED)
+
+        self.assertFalse(self.lib.process_pending(max_frames=8))
 
     def test_run_once_ctrlc_during_polling(self):
         self.init_lib()
@@ -1916,9 +2214,7 @@ class TestsPyrebus(unittest.TestCase):
 
         self.lib._send_message(message)
 
-        mock_pipein.send.assert_called_with(
-            json.dumps(message.to_dict()).encode("utf8")
-        )
+        mock_pipein.send.assert_called_with(json.dumps(message.to_dict()).encode("utf8"))
 
     def test_send_message_external_bus_not_configured(self):
         self.init_lib()
@@ -1931,6 +2227,137 @@ class TestsPyrebus(unittest.TestCase):
         self.lib._send_message(message)
 
         self.assertFalse(mock_pipein.send.called)
+
+    def test_get_mac_addresses_from_netifaces_no_adapter(self):
+        self.assertIsNone(PyreBus.get_mac_addresses_from_netifaces({}))
+
+    @patch("backend.pyrebus.netifaces")
+    def test_get_mac_addresses_from_netifaces_with_mac(self, mock_netifaces):
+        mock_netifaces.AF_LINK = 17
+        mock_netifaces.ifaddresses.return_value = {17: [{"addr": "aa:bb:cc:dd:ee:ff"}]}
+
+        mac = PyreBus.get_mac_addresses_from_netifaces({"adapter": "eth0"})
+
+        self.assertEqual(mac, {"addr": "aa:bb:cc:dd:ee:ff"})
+
+    def test_set_header_without_node(self):
+        self.init_lib()
+        self.lib.node = None
+
+        self.assertFalse(self.lib.set_header("hostname", "x"))
+
+    def test_set_header_none_value(self):
+        self.init_lib()
+        self.lib.node = Mock()
+
+        self.assertTrue(self.lib.set_header("hostname", None))
+        self.lib.node.set_header.assert_called_with("hostname", "")
+
+    def test_process_pending_not_configured(self):
+        self.init_lib()
+        self.lib._PyreBus__externalbus_configured = False
+
+        self.assertFalse(self.lib.process_pending())
+
+    def test_process_pending_hits_max_frames(self):
+        self.init_lib()
+        self.lib._PyreBus__externalbus_configured = True
+        self.lib._process_one = Mock(return_value=PyreBus._PROCESS_OK)
+
+        self.assertTrue(self.lib.process_pending(max_frames=3))
+        self.assertEqual(self.lib._process_one.call_count, 3)
+
+    @patch("backend.pyrebus.zmq")
+    def test_process_one_send_stopped(self, mock_zmq):
+        mock_zmq.POLLIN = "POLLIN"
+        self.init_lib()
+        self.lib._PyreBus__externalbus_configured = True
+        pipe_out = Mock()
+        self.lib.pipe_out = pipe_out
+        self.lib.node_socket = Mock()
+        self.lib.poller = Mock()
+        self.lib.poller.poll.return_value = {pipe_out: "POLLIN"}
+        self.lib._message_to_send_to_pipe = Mock(return_value=False)
+
+        self.assertEqual(self.lib._process_one(0), PyreBus._PROCESS_STOPPED)
+
+    @patch("backend.pyrebus.zmq")
+    def test_process_one_receive_stopped_and_exception(self, mock_zmq):
+        mock_zmq.POLLIN = "POLLIN"
+        self.init_lib()
+        self.lib._PyreBus__externalbus_configured = True
+        node_socket = Mock()
+        self.lib.pipe_out = Mock()
+        self.lib.node_socket = node_socket
+        self.lib.poller = Mock()
+        self.lib.poller.poll.return_value = {node_socket: "POLLIN"}
+        self.lib._message_to_receive_from_pipe = Mock(return_value=False)
+
+        self.assertEqual(self.lib._process_one(0), PyreBus._PROCESS_STOPPED)
+
+        self.lib._message_to_receive_from_pipe.side_effect = Exception("bad frame")
+        self.assertEqual(self.lib._process_one(0), PyreBus._PROCESS_STOPPED)
+
+    def test_message_to_receive_stop_type(self):
+        self.init_lib()
+        self.lib._PyreBus__externalbus_configured = True
+        self.lib._PyreBus__bus_name = "CLEEP"
+        peer_bytes = UUID("8bd91d82-3265-40d0-9417-f08c46468d25").bytes
+        self.lib.node = Mock()
+        self.lib.node.recv.return_value = [b"STOP", peer_bytes, b"CLEEP"]
+
+        self.assertFalse(self.lib._message_to_receive_from_pipe())
+        self.assertFalse(self.lib._PyreBus__externalbus_configured)
+
+    def test_stop_assertion_error_unexpected(self):
+        self.init_lib()
+        self.lib.pipe_in = Mock()
+        self.lib.pipe_out = Mock()
+        self.lib.node = Mock()
+        self.lib.node.stop.side_effect = AssertionError("unexpected")
+
+        self.lib.stop()
+
+        self.assertFalse(self.lib._PyreBus__externalbus_configured)
+
+    @patch("backend.pyrebus.Pyre")
+    @patch("backend.pyrebus.zmq")
+    def test_start_exception_cleanup(self, mock_zmq, mock_pyre):
+        self.init_lib()
+        mock_pyre.return_value.start.side_effect = Exception("node fail")
+        self.lib.stop = Mock(side_effect=Exception("cleanup fail"))
+
+        with self.assertRaises(Exception):
+            self.lib.start({"field": "value"}, "BUS", "CH")
+
+        self.lib.stop.assert_called()
+
+    @patch("backend.pyrebus.netaddr")
+    @patch("backend.pyrebus.zhelper_get_ifaddrs")
+    def test_get_mac_addresses_netaddr_v0_private(self, mock_getifaddrs, mock_netaddr):
+        mock_netaddr.__version__ = "0.8.0"
+        ip = Mock()
+        ip.is_private.return_value = True
+        mock_netaddr.IPAddress.return_value = ip
+        mock_getifaddrs.return_value = self.GET_IFADDRS
+        self.init_lib()
+
+        macs = self.lib.get_mac_addresses()
+
+        self.assertTrue(isinstance(macs, list))
+        ip.is_private.assert_called()
+
+    @patch("backend.pyrebus.netaddr")
+    @patch("backend.pyrebus.zhelper_get_ifaddrs")
+    def test_get_mac_addresses_skips_falsy_ip(self, mock_getifaddrs, mock_netaddr):
+        mock_netaddr.__version__ = "1.0.0"
+        mock_netaddr.IPAddress.return_value = None
+        mock_getifaddrs.return_value = self.GET_IFADDRS
+        self.init_lib()
+
+        macs = self.lib.get_mac_addresses()
+
+        self.assertEqual(macs, [])
 
 
 if __name__ == "__main__":

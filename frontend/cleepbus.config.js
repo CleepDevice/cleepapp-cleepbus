@@ -9,6 +9,7 @@ function(cleepbusService, $filter) {
     var cleepbusConfigController = function() {
         var self = this;
         self.loading = false;
+        self.loaded = false;
         self.status = {
             running: false,
             restart_pending: false,
@@ -29,14 +30,17 @@ function(cleepbusService, $filter) {
         };
 
         self.refresh = function() {
+            if (self.loading) {
+                return;
+            }
             self.loading = true;
             return cleepbusService.getBusStatus()
                 .then(function(resp) {
-                    if (resp.error) {
-                        return;
-                    }
                     self.status = resp.data || self.status;
+                    self.loaded = true;
                     self._render();
+                }, function() {
+                    // rpcService already toasts the error
                 })
                 .finally(function() {
                     self.loading = false;
@@ -62,7 +66,8 @@ function(cleepbusService, $filter) {
                     title: host,
                     subtitle: `${ip}${peer.cleepdesktop ? ' · desktop' : ''} · ${peer.uuid}`,
                     icon: peer.online ? 'lan-connect' : 'lan-disconnect',
-                    iconStyle: peer.online ? 'color: #2e7d32' : 'color: #9e9e9e',
+                    // cl-icon uses ng-class; pass design-system classes (not CSS color strings)
+                    iconStyle: peer.online ? 'md-primary' : '',
                     clicks: [],
                 };
             });

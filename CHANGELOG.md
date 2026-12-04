@@ -12,12 +12,27 @@
 - Sync ZRE ``hostname`` header on ``parameters.hostname.update`` (clears stale peer name after rename)
 - Map core peer device info (`_get_peer_device_info`) to ZRE headers in the app; inventory stays in `CleepExternalBus`
 - Apply changes to new test stack (pylint)
+- Add black/isort pre-commit hooks (same setup as cleepapp-network)
+- Add `.codacy.yml` to ignore changelog markdownlint and AngularJS prettier noise
+- Drain up to 32 pending ZRE/pipe frames per module tick (`process_pending`)
+- Raise backend unit-test coverage to 100% (start/loopback, process_pending, peer headers, inbound commands)
 
 ### Added
 - Refresh the peer `auth` header from inventory so desktop sees live HTTP basic-auth state (same cadence as `remoteaccess`)
 - Promote ``auth`` onto ``get_peers`` entries for LAN gateway catalogue
 - Force-refresh ZRE `auth` header on ``parameters.auth.update`` (before bus broadcast)
 - Apply inbound peer header events locally (`parameters.auth.update`, `parameters.hostname.update`, `core.remoteaccess.update`) so peer cache stays fresh without reconnect
+
+### Fixed
+- Fix shebang in `cleepbus.py`
+- Mark peers offline when the external bus stops (no EXIT after stop)
+- Cache hostname updates even when the bus is not running
+- Match network IP changes against the endpoint host exactly (not substring)
+- Tear down partial/loopback pyre starts; always stop before restart
+- Treat poll failures as bus death (restart discovery)
+- Ignore peers without uuid; reject peer sends when the bus is down
+- Accept integer command timeouts (coerce to float)
+- Config page: peer icon uses `md-primary`, handle RPC errors, loading empty states
 
 ## [2.3.4] - 2026-10-16
 

@@ -1,21 +1,23 @@
 #!/usr/bin/env python
 # -*- coding: utf-8 -*-
 
+import binascii
+import ipaddress
 import json
 import logging
+import os
 import time
 import uuid
-import binascii
-import os
-import ipaddress
 from urllib.parse import urlparse
-from cleep.libs.internals.externalbus import ExternalBus
-from cleep.common import MessageRequest
-from pyre_gevent import Pyre
-from pyre_gevent.zhelper import get_ifaddrs as zhelper_get_ifaddrs, u
-import zmq.green as zmq
-import netifaces
+
 import netaddr
+import netifaces
+import zmq.green as zmq
+from cleep.common import MessageRequest
+from cleep.libs.internals.externalbus import ExternalBus
+from pyre_gevent import Pyre
+from pyre_gevent.zhelper import get_ifaddrs as zhelper_get_ifaddrs
+from pyre_gevent.zhelper import u
 
 
 class PyreBus(ExternalBus):
@@ -108,37 +110,29 @@ class PyreBus(ExternalBus):
             for name, data in iface.items():
                 self.logger.debug('Checking out interface "%s": %s', name, data)
                 data_2 = data.get(netifaces.AF_INET, None)
-                self.logger.debug(' -> found data_2: %s', data_2)
+                self.logger.debug(" -> found data_2: %s", data_2)
                 data_10 = data.get(netifaces.AF_INET6, None)
-                self.logger.debug(' -> found data_10: %s', data_10)
+                self.logger.debug(" -> found data_10: %s", data_10)
                 data_17 = data.get(netifaces.AF_PACKET, None)
-                self.logger.debug(' -> found data_17: %s', data_17)
+                self.logger.debug(" -> found data_17: %s", data_17)
                 # workaround: fallback to netifaces module to find mac addr
                 if not data_17 and data_2:
                     data_17 = PyreBus.get_mac_addresses_from_netifaces(data_2)
-                    self.logger.debug(' -> found data_17 again: %s', data_17)
+                    self.logger.debug(" -> found data_17 again: %s", data_17)
 
                 if not data_2 and not data_10:
                     self.logger.debug('AF_INET(6) not found for interface "%s".', name)
                     continue
                 if not data_17:
-                    self.logger.debug(
-                        'AF_PACKET(17) not found for interface "%s".', name
-                    )
+                    self.logger.debug('AF_PACKET(17) not found for interface "%s".', name)
                     continue
 
-                address_str = (data_2 and data_2.get("addr", None)) or (
-                    data_10 and data_10.get("addr", None)
-                )
-                netmask_str = (data_2 and data_2.get("netmask", None)) or (
-                    data_10 and data_10.get("netmask", None)
-                )
+                address_str = (data_2 and data_2.get("addr", None)) or (data_10 and data_10.get("addr", None))
+                netmask_str = (data_2 and data_2.get("netmask", None)) or (data_10 and data_10.get("netmask", None))
                 mac_str = data_17.get("addr", None)
 
                 if not address_str or not netmask_str:
-                    self.logger.debug(
-                        'Address or netmask not found for interface "%s".', name
-                    )
+                    self.logger.debug('Address or netmask not found for interface "%s".', name)
                     continue
                 if not mac_str:
                     self.logger.debug('Mac address not found for interface "%s".', name)
@@ -156,14 +150,10 @@ class PyreBus(ExternalBus):
                 # drop loopback and link interfaces
                 interface = ipaddress.ip_interface(u(address_str))
                 if interface.is_loopback:
-                    self.logger.debug(
-                        'Interface "%s" is a loopback device, drop it.', name
-                    )
+                    self.logger.debug('Interface "%s" is a loopback device, drop it.', name)
                     continue
                 if interface.is_link_local:
-                    self.logger.debug(
-                        'Interface "%s" is a link-local device, drop it.', name
-                    )
+                    self.logger.debug('Interface "%s" is a link-local device, drop it.', name)
                     continue
 
                 # keep only private interface (not exposed to internet)
@@ -171,16 +161,14 @@ class PyreBus(ExternalBus):
                 if not ip_address:
                     continue
                 # handle netaddr breaking changes
-                if netaddr.__version__.startswith('0.'):
+                if netaddr.__version__.startswith("0."):
                     # is_private does not exist anymore on new IpAddress lib version
                     # pylint: disable=no-member
                     ip_is_private = ip_address.is_private()
                 else:
                     ip_is_private = ip_address.is_ipv4_private_use() or ip_address.is_ipv6_unique_local()
                 if not ip_is_private:
-                    self.logger.debug(
-                        'Interface "%s" refers to public ip address, drop it.', name
-                    )
+                    self.logger.debug('Interface "%s" refers to public ip address, drop it.', name)
                     continue
 
                 macs.append(mac_str)
@@ -210,11 +198,7 @@ class PyreBus(ExternalBus):
         addresses = netifaces.ifaddresses(adapter)
         mac_addr = addresses.get(netifaces.AF_LINK, None)
 
-        return (
-            mac_addr[0]
-            if mac_addr and len(mac_addr) > 0 and mac_addr[0].get("addr", None)
-            else None
-        )
+        return mac_addr[0] if mac_addr and len(mac_addr) > 0 and mac_addr[0].get("addr", None) else None
 
     def stop(self):
         """
@@ -274,50 +258,59 @@ class PyreBus(ExternalBus):
         self.__bus_name = bus_name
         self.__bus_channel = bus_channel
 
-        # zmq context
-        if self.context is None:
-            self.context = zmq.Context()
+        try:
+            # zmq context
+            if self.context is None:
+                self.context = zmq.Context()
 
-        # communication pipe
-        self.pipe_in = self.context.socket(zmq.PAIR)
-        self.pipe_in.setsockopt(zmq.LINGER, 0)
-        self.pipe_in.setsockopt(zmq.RCVHWM, 100)
-        self.pipe_in.setsockopt(zmq.SNDHWM, 100)
-        self.pipe_in.setsockopt(zmq.SNDTIMEO, 5000)
-        self.pipe_in.setsockopt(zmq.RCVTIMEO, 5000)
+            # communication pipe
+            self.pipe_in = self.context.socket(zmq.PAIR)
+            self.pipe_in.setsockopt(zmq.LINGER, 0)
+            self.pipe_in.setsockopt(zmq.RCVHWM, 100)
+            self.pipe_in.setsockopt(zmq.SNDHWM, 100)
+            self.pipe_in.setsockopt(zmq.SNDTIMEO, 5000)
+            self.pipe_in.setsockopt(zmq.RCVTIMEO, 5000)
 
-        self.pipe_out = self.context.socket(zmq.PAIR)
-        self.pipe_out.setsockopt(zmq.LINGER, 0)
-        self.pipe_out.setsockopt(zmq.RCVHWM, 100)
-        self.pipe_out.setsockopt(zmq.SNDHWM, 100)
-        self.pipe_out.setsockopt(zmq.SNDTIMEO, 5000)
-        self.pipe_out.setsockopt(zmq.RCVTIMEO, 5000)
+            self.pipe_out = self.context.socket(zmq.PAIR)
+            self.pipe_out.setsockopt(zmq.LINGER, 0)
+            self.pipe_out.setsockopt(zmq.RCVHWM, 100)
+            self.pipe_out.setsockopt(zmq.SNDHWM, 100)
+            self.pipe_out.setsockopt(zmq.SNDTIMEO, 5000)
+            self.pipe_out.setsockopt(zmq.RCVTIMEO, 5000)
 
-        iface = f"inproc://{binascii.hexlify(os.urandom(8))}"
-        self.pipe_in.bind(iface)
-        self.pipe_out.connect(iface)
+            iface = f"inproc://{binascii.hexlify(os.urandom(8))}"
+            self.pipe_in.bind(iface)
+            self.pipe_out.connect(iface)
 
-        # create node
-        self.node = Pyre(self.__bus_name)
-        for key, value in infos.items():
-            self.node.set_header(key, value)
-        self.node.join(self.__bus_channel)
-        self.node.start()
+            # create node
+            self.node = Pyre(self.__bus_name)
+            for key, value in infos.items():
+                self.node.set_header(key, value)
+            self.node.join(self.__bus_channel)
+            self.node.start()
 
-        # communication socket
-        self.node_socket = self.node.socket()
+            # communication socket
+            self.node_socket = self.node.socket()
 
-        # poller
-        self.poller = zmq.Poller()
-        self.poller.register(self.pipe_out, zmq.POLLIN)
-        self.poller.register(self.node_socket, zmq.POLLIN)
+            # poller
+            self.poller = zmq.Poller()
+            self.poller.register(self.pipe_out, zmq.POLLIN)
+            self.poller.register(self.node_socket, zmq.POLLIN)
 
-        self.__externalbus_configured = True
+            self.__externalbus_configured = True
 
-        # check endpoint
-        self.endpoint = self.node.endpoint()
-        self.logger.info('Connected to cleepbus endpoint "%s"', self.endpoint)
-        return self.endpoint.find("127.0.0.1") == -1
+            # check endpoint
+            self.endpoint = self.node.endpoint()
+            self.logger.info('Connected to cleepbus endpoint "%s"', self.endpoint)
+            return self.endpoint.find("127.0.0.1") == -1
+        except Exception:
+            # Partial start (pipe/node created) would leak sockets; always tear down
+            self.logger.exception("Exception during pyrebus start, cleaning up")
+            try:
+                self.stop()
+            except Exception:
+                self.logger.exception("Exception during pyrebus start cleanup")
+            raise
 
     def is_running(self):
         """
@@ -355,12 +348,50 @@ class PyreBus(ExternalBus):
             bool: return True all the time except when bus is stopped or not configured
                   This is only useful when run_once is called by 'run' function
         """
+        result = self._process_one(timeout_ms)
+        return result != self._PROCESS_STOPPED
+
+    def process_pending(self, max_frames=32):
+        """
+        Drain up to ``max_frames`` pending ZRE/pipe frames in one module tick.
+
+        First frame waits ``POLL_TIMEOUT``; further frames use a non-blocking poll so a
+        backlog does not wait one BusClient pull-loop (~1s) per frame.
+
+        Args:
+            max_frames (int): max frames to handle in this call
+
+        Returns:
+            bool: False if bus stopped / not configured, True otherwise
+        """
+        if not self.__externalbus_configured:
+            return False
+
+        for index in range(max(1, max_frames)):
+            timeout_ms = self.POLL_TIMEOUT if index == 0 else 0
+            result = self._process_one(timeout_ms)
+            if result == self._PROCESS_STOPPED:
+                return False
+            if result == self._PROCESS_IDLE:
+                return True
+        return True
+
+    # Internal poll outcomes for run_once / process_pending
+    _PROCESS_STOPPED = 0
+    _PROCESS_IDLE = 1
+    _PROCESS_OK = 2
+
+    def _process_one(self, timeout_ms=None):
+        """
+        Poll and handle a single frame.
+
+        Returns:
+            int: _PROCESS_STOPPED, _PROCESS_IDLE, or _PROCESS_OK
+        """
         # check configuration
         if not self.__externalbus_configured:
-            self.logger.debug(
-                "External bus is not configured yet, maybe no netword connection"
-            )
-            return False
+            self.logger.debug("External bus is not configured yet, maybe no network connection")
+            return self._PROCESS_STOPPED
 
         # poll external bus
         items = {}
@@ -371,18 +402,30 @@ class PyreBus(ExternalBus):
             # stop requested by user
             self.logger.debug("Stop Pyre bus")
             self.node.stop()
-            return False
+            return self._PROCESS_STOPPED
         except Exception:
-            self.logger.exception("Exception occured during externalbus polling:")
+            self.logger.exception("Exception occurred during externalbus polling:")
+            # Broken poller: signal death so the module restarts discovery
+            return self._PROCESS_STOPPED
 
         # process received data
         if self.pipe_out in items and items[self.pipe_out] == zmq.POLLIN:
-            return self._message_to_send_to_pipe()
+            if self._message_to_send_to_pipe():
+                return self._PROCESS_OK
+            return self._PROCESS_STOPPED
         if self.node_socket in items and items[self.node_socket] == zmq.POLLIN:
-            return self._message_to_receive_from_pipe()
+            try:
+                if self._message_to_receive_from_pipe():
+                    return self._PROCESS_OK
+                return self._PROCESS_STOPPED
+            except Exception:
+                # Malformed ENTER/payload must not kill the greenlet silently forever;
+                # treat as bus death so discovery restarts cleanly.
+                self.logger.exception("Exception handling inbound pyre frame:")
+                return self._PROCESS_STOPPED
 
-        # timeout
-        return True
+        # timeout / nothing ready
+        return self._PROCESS_IDLE
 
     def _message_to_receive_from_pipe(self):
         """
@@ -400,16 +443,12 @@ class PyreBus(ExternalBus):
         data_type = data.pop(0).decode("utf-8")
         # Beacon/discovery death: single-frame "$TERM" (no peer/name frames)
         if data_type == "$TERM":
-            self.logger.warning(
-                "Pyre node terminated ($TERM): discovery/beacon is dead"
-            )
+            self.logger.warning("Pyre node terminated ($TERM): discovery/beacon is dead")
             self.__externalbus_configured = False
             return False
 
         if len(data) < 2:
-            self.logger.warning(
-                "Malformed pyre message type=%s (missing peer/name frames)", data_type
-            )
+            self.logger.warning("Malformed pyre message type=%s (missing peer/name frames)", data_type)
             return True
 
         data_peer = uuid.UUID(bytes=data.pop(0))
@@ -418,9 +457,7 @@ class PyreBus(ExternalBus):
 
         # check message origin
         if data_name != self.__bus_name:
-            self.logger.debug(
-                "Peer connected from another bus: peer=%s bus=%s", data_peer, data_name
-            )
+            self.logger.debug("Peer connected from another bus: peer=%s bus=%s", data_peer, data_name)
             return True
 
         if data_type in ("SHOUT", "WHISPER"):
@@ -542,9 +579,7 @@ class PyreBus(ExternalBus):
         else:
             # shout message (broadcast)
             self.logger.debug("Shout message: %s", cleaned_message)
-            self.node.shout(
-                self.__bus_channel, json.dumps(cleaned_message).encode("utf-8")
-            )
+            self.node.shout(self.__bus_channel, json.dumps(cleaned_message).encode("utf-8"))
 
         return True
 

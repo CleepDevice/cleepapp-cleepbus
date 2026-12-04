@@ -1,14 +1,17 @@
-# !/usr/bin/env python
-#  -*- coding: utf-8 -*-
+#!/usr/bin/env python
+# -*- coding: utf-8 -*-
 
 import json
 import time
 from collections import deque
-from cleep.core import CleepExternalBus
-from cleep.libs.configs.hostname import Hostname
+from urllib.parse import urlparse
+
+import cleep.libs.internals.tools as Tools
 from cleep import __version__ as VERSION
 from cleep.common import MessageRequest, MessageResponse, PeerInfos
-import cleep.libs.internals.tools as Tools
+from cleep.core import CleepExternalBus
+from cleep.exception import CommandError
+from cleep.libs.configs.hostname import Hostname
 
 # pylint: disable=E0402
 from .pyrebus import PyreBus
@@ -44,6 +47,8 @@ class Cleepbus(CleepExternalBus):
     RESTART_BACKOFF = 30.0
     # Ring buffer of recent bus activity for the config/debug page
     BUS_LOG_SIZE = 20
+    # Max ZRE/pipe frames to drain per _on_process tick (avoids 1 frame / pull-loop)
+    PROCESS_MAX_FRAMES = 32
 
     def __init__(self, bootstrap, debug_enabled):
         """
@@ -124,9 +129,7 @@ class Cleepbus(CleepExternalBus):
 
         # get installed modules
         modules = {}
-        resp = self.send_command(
-            "get_modules", "inventory", timeout=self.PEER_INFOS_MODULES_TIMEOUT
-        )
+        resp = self.send_command("get_modules", "inventory", timeout=self.PEER_INFOS_MODULES_TIMEOUT)
         if not resp.error:
             modules = resp.data
 
@@ -172,18 +175,14 @@ class Cleepbus(CleepExternalBus):
             PeerInfos: peer informations
         """
         peer_infos = PeerInfos()
-        peer_infos.uuid = infos.get("uuid", None)
+        peer_infos.uuid = infos.get("uuid") or None
         peer_infos.hostname = infos.get("hostname", None)
         peer_infos.port = int(infos.get("port", peer_infos.port))
         peer_infos.ssl = Cleepbus._as_bool(infos.get("ssl"), peer_infos.ssl)
-        peer_infos.cleepdesktop = Cleepbus._as_bool(
-            infos.get("cleepdesktop"), peer_infos.cleepdesktop
-        )
+        peer_infos.cleepdesktop = Cleepbus._as_bool(infos.get("cleepdesktop"), peer_infos.cleepdesktop)
         peer_infos.macs = json.loads(infos.get("macs", "[]"))
         peer_infos.extra = {
-            key: value
-            for key, value in infos.items()
-            if key not in ["uuid", "hostname", "port", "ssl", "cleepdesktop", "macs"]
+            key: value for key, value in infos.items() if key not in ["uuid", "hostname", "port", "ssl", "cleepdesktop", "macs"]
         }
 
         return peer_infos
@@ -202,11 +201,7 @@ class Cleepbus(CleepExternalBus):
         remoteaccess = info.get("remoteaccess") or {}
         if not isinstance(remoteaccess, dict):
             remoteaccess = {}
-        remoteaccess = {
-            str(name): url
-            for name, url in remoteaccess.items()
-            if isinstance(url, str) and url
-        }
+        remoteaccess = {str(name): url for name, url in remoteaccess.items() if isinstance(url, str) and url}
         return {
             "auth": "1" if info.get("auth") else "0",
             "remoteaccess": json.dumps(remoteaccess, sort_keys=True),
@@ -223,10 +218,7 @@ class Cleepbus(CleepExternalBus):
             return
 
         now = time.time()
-        if (
-            not force
-            and now - self.__last_peer_device_info_refresh < self.PEER_DEVICE_INFO_REFRESH
-        ):
+        if not force and now - self.__last_peer_device_info_refresh < self.PEER_DEVICE_INFO_REFRESH:
             return
         self.__last_peer_device_info_refresh = now
 
@@ -282,17 +274,13 @@ class Cleepbus(CleepExternalBus):
 
         if self.external_bus.is_running():
             try:
-                still_running = self.external_bus.run_once()
+                still_running = self.external_bus.process_pending(self.PROCESS_MAX_FRAMES)
             except Exception:
-                self.logger.exception(
-                    "External bus poll failed unexpectedly, restarting discovery"
-                )
+                self.logger.exception("External bus poll failed unexpectedly, restarting discovery")
                 still_running = False
 
             if not still_running:
-                self.logger.warning(
-                    "External bus stopped unexpectedly (discovery dead), restarting"
-                )
+                self.logger.warning("External bus stopped unexpectedly (discovery dead), restarting")
                 self._log_bus(
                     "system",
                     "Discovery stopped unexpectedly ($TERM / empty / poll fail)",
@@ -302,9 +290,7 @@ class Cleepbus(CleepExternalBus):
                     # Always tear down so is_running() is False (no silent zombie)
                     self._stop_external_bus()
                 except Exception:
-                    self.logger.exception(
-                        "Error while stopping dead external bus before restart"
-                    )
+                    self.logger.exception("Error while stopping dead external bus before restart")
 
         if self.__restart_pending:
             self._restart_external_bus()
@@ -313,10 +299,37 @@ class Cleepbus(CleepExternalBus):
         """
         Start external bus
         """
-        self.external_bus.start(self.get_peer_infos())
+        try:
+            started = self.external_bus.start(self.get_peer_infos())
+        except Exception:
+            self.logger.exception("Error while starting external bus")
+            try:
+                self.external_bus.stop()
+            except Exception:
+                self.logger.exception("Error while cleaning up failed external bus start")
+            self.__restart_pending = True
+            self._log_bus("system", "External bus start failed")
+            return
+
+        if not started:
+            # Bound to loopback — discovery is useless until a real IP appears
+            self.logger.warning("External bus bound to loopback, deferring start")
+            try:
+                self.external_bus.stop()
+            except Exception:
+                self.logger.exception("Error while stopping loopback external bus")
+            self.__restart_pending = True
+            self._log_bus("system", "External bus deferred (loopback)")
+            return
+
         self.__restart_pending = False
         endpoint = getattr(self.external_bus, "endpoint", None)
         self._log_bus("system", "External bus started", endpoint)
+
+    def _mark_peers_offline(self):
+        """Mark all known peers offline (bus stopped; EXIT events will not arrive)."""
+        for peer_infos in self.peers.values():
+            peer_infos.online = False
 
     def _stop_external_bus(self, clear_restart=False):
         """
@@ -328,6 +341,7 @@ class Cleepbus(CleepExternalBus):
         self.logger.debug("Stop external bus")
         was_running = self.external_bus.is_running()
         self.external_bus.stop()
+        self._mark_peers_offline()
         if clear_restart:
             self.__restart_pending = False
         if was_running:
@@ -340,17 +354,15 @@ class Cleepbus(CleepExternalBus):
         self.__restart_pending = True
         now = time.time()
         if now - self.__last_restart_attempt < self.RESTART_BACKOFF:
-            self.logger.debug(
-                "External bus restart deferred (backoff %.0fs)", self.RESTART_BACKOFF
-            )
+            self.logger.debug("External bus restart deferred (backoff %.0fs)", self.RESTART_BACKOFF)
             return
 
         self.__last_restart_attempt = now
         self.logger.info("Restarting external bus")
         self._log_bus("system", "Restarting external bus")
         try:
-            if self.external_bus.is_running():
-                self._stop_external_bus()
+            # Always tear down (even if is_running is False after a partial start)
+            self._stop_external_bus()
         except Exception:
             self.logger.exception("Error while stopping external bus before restart")
 
@@ -361,6 +373,24 @@ class Cleepbus(CleepExternalBus):
             self._log_bus("system", "External bus restart failed")
             # Keep pending so the next process cycle retries after backoff
             self.__restart_pending = True
+
+    @staticmethod
+    def _endpoint_ip(endpoint):
+        """
+        Extract host/IP from a ZRE endpoint URL (e.g. tcp://192.168.1.10:5670).
+
+        Args:
+            endpoint (str): pyre endpoint
+
+        Returns:
+            str|None: hostname/IP or None
+        """
+        if not endpoint:
+            return None
+        try:
+            return urlparse(endpoint).hostname
+        except Exception:
+            return None
 
     def _find_existing_peer(self, peer_infos):
         """
@@ -498,9 +528,7 @@ class Cleepbus(CleepExternalBus):
         # fill message with peer infos
         peer_infos = self._get_peer_infos_from_peer_id(peer_id)
         if not peer_infos:
-            self.logger.warning(
-                'Received message from unknown peer "%s", drop it: %s', peer_id, message
-            )
+            self.logger.warning('Received message from unknown peer "%s", drop it: %s', peer_id, message)
             self._log_bus("in", f"Dropped message from unknown peer {peer_id}")
             return None
         message.peer_infos = peer_infos
@@ -521,9 +549,7 @@ class Cleepbus(CleepExternalBus):
         if message.is_command():
             # Offload to a background task: send_command is blocking and would
             # starve the BusClient loop / ZRE poll if run inline.
-            task = self.task_factory.create_task(
-                None, self._execute_inbound_command, task_args=[message]
-            )
+            task = self.task_factory.create_task(None, self._execute_inbound_command, task_args=[message])
             task.start()
             return None
 
@@ -585,11 +611,7 @@ class Cleepbus(CleepExternalBus):
                 return False
             if peer_infos.extra is None:
                 peer_infos.extra = {}
-            cleaned = {
-                str(name): url
-                for name, url in urls.items()
-                if isinstance(url, str) and url
-            }
+            cleaned = {str(name): url for name, url in urls.items() if isinstance(url, str) and url}
             peer_infos.extra["remoteaccess"] = json.dumps(cleaned, sort_keys=True)
             self.logger.info(
                 'Peer "%s" remoteaccess updated',
@@ -645,16 +667,10 @@ class Cleepbus(CleepExternalBus):
                 message.peer_infos.uuid if message.peer_infos else None,
             )
             try:
-                error_response = MessageResponse(
-                    error=True, message="Inbound command execution failed"
-                )
-                self.external_bus._send_command_response_to_peer(
-                    message, error_response
-                )
+                error_response = MessageResponse(error=True, message="Inbound command execution failed")
+                self.external_bus._send_command_response_to_peer(message, error_response)
             except Exception:
-                self.logger.exception(
-                    "Unable to send inbound command error response to peer"
-                )
+                self.logger.exception("Unable to send inbound command error response to peer")
 
     def _on_peer_connected(self, peer_id, peer_infos):
         """
@@ -664,6 +680,11 @@ class Cleepbus(CleepExternalBus):
             peer_id (string): peer identifier
             peer_infos (PeerInfos): peer informations (ip, port, ssl...)
         """
+        if not peer_infos.uuid:
+            self.logger.warning("Ignoring peer %s without uuid", peer_id)
+            self._log_bus("system", f"Ignored peer without uuid: {peer_id}")
+            return
+
         # find existing peer
         existing_peer_uuid = self._find_existing_peer(peer_infos)
 
@@ -740,7 +761,9 @@ class Cleepbus(CleepExternalBus):
             new_ip = params.get("ipaddress")
             if self.external_bus.is_running():
                 endpoint = getattr(self.external_bus, "endpoint", None) or ""
-                if new_ip and endpoint and new_ip not in endpoint:
+                # Exact host match (avoid "10.0.0.1" matching "tcp://10.0.0.15:…")
+                bound_ip = self._endpoint_ip(endpoint)
+                if new_ip and bound_ip and new_ip != bound_ip:
                     self.logger.info(
                         "Network IP changed to %s (endpoint was %s), restarting external bus",
                         new_ip,
@@ -758,7 +781,11 @@ class Cleepbus(CleepExternalBus):
                     new_ip,
                 )
                 self._log_bus("system", f"Network updated ({new_ip}) — starting bus")
-                self._start_external_bus()
+                try:
+                    self._start_external_bus()
+                except Exception:
+                    self.logger.exception("Error while starting external bus after network update")
+                    self.__restart_pending = True
             return
 
         if event["event"] == "core.remoteaccess.update":
@@ -770,18 +797,20 @@ class Cleepbus(CleepExternalBus):
             self._refresh_peer_headers(force=True)
 
         if event["event"] == "parameters.hostname.update":
-            # Hostname lives outside peer device-info; sync ZRE header + local cache
+            # Hostname lives outside peer device-info; always refresh local cache
             params = event.get("params") or {}
             new_hostname = params.get("hostname")
-            if new_hostname and self.external_bus.is_running():
+            if new_hostname:
                 self.hostname.hostname = new_hostname
-                self.external_bus.set_header("hostname", new_hostname)
-                self.logger.info('Updated ZRE hostname header to "%s"', new_hostname)
+                if self.external_bus.is_running():
+                    self.external_bus.set_header("hostname", new_hostname)
+                    self.logger.info('Updated ZRE hostname header to "%s"', new_hostname)
 
-        if (not event["startup"] if "startup" in event else True) and (
-            event["propagate"] if "propagate" in event else False
-        ):
+        if (not event["startup"] if "startup" in event else True) and (event["propagate"] if "propagate" in event else False):
             # broadcast events to external bus that are allowed to go outside of the device
+            if not self.external_bus.is_running():
+                self.logger.debug("Dropping propagate event %s: external bus not running", event.get("event"))
+                return
             message = MessageRequest()
             message.event = event.get("event")
             message.params = event.get("params")
@@ -795,9 +824,7 @@ class Cleepbus(CleepExternalBus):
             # drop current event
             self.logger.debug("Received event %s dropped", event["event"])
 
-    def _send_command_to_peer(
-        self, command, to, peer_uuid, params=None, timeout=8.0, manual_response=None
-    ):
+    def _send_command_to_peer(self, command, to, peer_uuid, params=None, timeout=8.0, manual_response=None):
         """
         Send command to specified peer
 
@@ -809,6 +836,9 @@ class Cleepbus(CleepExternalBus):
             timeout (float): command timeout. Should be greater than 3.0 seconds. Default 8.0
             manual_response (function): function to call after command response was received
         """
+        if isinstance(timeout, int):
+            timeout = float(timeout)
+
         # check parameters
         self._check_parameters(
             [
@@ -839,6 +869,9 @@ class Cleepbus(CleepExternalBus):
                 },
             ]
         )
+
+        if not self.external_bus.is_running():
+            raise CommandError("External bus is not running")
 
         # prepare message
         message = MessageRequest()
@@ -882,6 +915,9 @@ class Cleepbus(CleepExternalBus):
                 {"name": "params", "type": dict, "value": params, "none": True},
             ]
         )
+
+        if not self.external_bus.is_running():
+            raise CommandError("External bus is not running")
 
         # prepare message
         message = MessageRequest()
