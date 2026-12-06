@@ -207,18 +207,29 @@ class PyreBus(ExternalBus):
         # send stop message to unblock pyre task
         if self.pipe_in is not None:
             self.logger.debug("Send STOP on pipe")
-            self.pipe_in.send(json.dumps(self.BUS_STOP).encode("utf-8"))
-            time.sleep(0.15)
+            try:
+                self.pipe_in.send(json.dumps(self.BUS_STOP).encode("utf-8"))
+                time.sleep(0.15)
+            except Exception:
+                self.logger.exception("Exception sending STOP on pipe")
 
             # and close everything
-            self.pipe_in.close()
+            try:
+                self.pipe_in.close()
+            except Exception:
+                self.logger.exception("Exception closing pipe_in")
             self.pipe_in = None
 
-            self.pipe_out.close()
+        if self.pipe_out is not None:
+            try:
+                self.pipe_out.close()
+            except Exception:
+                self.logger.exception("Exception closing pipe_out")
             self.pipe_out = None
 
+        if self.node is not None:
             try:
-                self.node and self.node.stop()
+                self.node.stop()
             except zmq.ZMQError:  # pragma: no cover
                 pass
             except AssertionError as error:
@@ -228,11 +239,20 @@ class PyreBus(ExternalBus):
             except Exception:
                 self.logger.exception("Exception stopping pyre node")
             time.sleep(0.15)
-            self.node = None
-            self.node_socket = None
-            self.poller = None
+        self.node = None
+        self.node_socket = None
+        self.poller = None
 
-            self.__externalbus_configured = False
+        # Always destroy the zmq context so the process can exit (lingering
+        # green Context keeps coverage/pytest alive after a real bus start).
+        if self.context is not None:
+            try:
+                self.context.term()
+            except Exception:
+                self.logger.exception("Exception terminating zmq context")
+            self.context = None
+
+        self.__externalbus_configured = False
 
     def start(self, infos, bus_name="CLEEP", bus_channel="CLEEP"):
         """
