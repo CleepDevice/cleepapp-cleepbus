@@ -1,6 +1,6 @@
 # Changelog
 
-## [Unreleased]
+## [3.0.0] - 2026-12-06
 
 ### Changed
 - Require pyre-gevent 1.0.2 (rate-limited beacon send warnings on persistent
