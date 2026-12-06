@@ -3,6 +3,8 @@
 ## [Unreleased]
 
 ### Changed
+- Require pyre-gevent 1.0.2 (rate-limited beacon send warnings on persistent
+  `ENETUNREACH` / network flaps)
 - Require pyre-gevent 1.0.1 (mailbox reconnect on beacon, monotonic peer timers,
   beacon refreshes expiry only so dead TCP still gets evasive PING, JOIN/LEAVE
   status mismatch no longer kills the bus greenlet)
