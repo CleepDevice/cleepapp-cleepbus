@@ -468,7 +468,7 @@ class Cleepbus(CleepExternalBus):
         Return Pyre connection status and recent bus activity for the config UI.
 
         Returns:
-            dict::
+            dict: bus status and recent activity for the config UI::
 
             {
                 running (bool): True if external bus is up
@@ -483,6 +483,7 @@ class Cleepbus(CleepExternalBus):
                 messages (list): last BUS_LOG_SIZE activity entries, newest first
                     [{ts, kind, summary, detail}, ...]
             }
+
         """
         peers_rows = []
         online = 0

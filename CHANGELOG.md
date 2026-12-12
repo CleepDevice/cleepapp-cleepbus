@@ -3,6 +3,7 @@
 ## [3.0.0] - 2026-12-06
 
 ### Changed
+
 - Require pyre-gevent 1.0.2 (rate-limited beacon send warnings on persistent
   `ENETUNREACH` / network flaps)
 - Require pyre-gevent 1.0.1 (mailbox reconnect on beacon, monotonic peer timers,
@@ -20,12 +21,15 @@
 - Raise backend unit-test coverage to 100% (start/loopback, process_pending, peer headers, inbound commands)
 
 ### Added
+
 - Refresh the peer `auth` header from inventory so desktop sees live HTTP basic-auth state (same cadence as `remoteaccess`)
 - Promote ``auth`` onto ``get_peers`` entries for LAN gateway catalogue
 - Force-refresh ZRE `auth` header on ``parameters.auth.update`` (before bus broadcast)
 - Apply inbound peer header events locally (`parameters.auth.update`, `parameters.hostname.update`, `core.remoteaccess.update`) so peer cache stays fresh without reconnect
 
 ### Fixed
+
+- `get_bus_status` Returns docstring: add dict description before `::` so CleepDoc parses the format block (modbuild doc-check)
 - Fix shebang in `cleepbus.py`
 - Mark peers offline when the external bus stops (no EXIT after stop)
 - Cache hostname updates even when the bus is not running
